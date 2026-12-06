@@ -109,11 +109,17 @@ class ItemRepository(private val dataDir: File) {
         return updated
     }
 
+    /**
+     * Reorders the item's photos. [order] is treated as a ranking only: unknown and
+     * duplicate names are ignored, and photos it omits (e.g. ones uploaded after the
+     * client last fetched the item) keep their relative order at the end. Reordering
+     * can therefore never add, drop or duplicate a photo.
+     */
     fun reorderPhotos(itemId: String, order: List<String>): Item? {
         val item = getItem(itemId) ?: return null
-        val existing = item.photos.toSet()
+        val ranked = order.filter { it in item.photos }.distinct()
         val updated = item.copy(
-            photos = order.filter { it in existing },
+            photos = ranked + (item.photos - ranked.toSet()),
             updatedAt = Instant.now().toString()
         )
         saveItem(updated)
