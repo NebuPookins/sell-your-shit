@@ -3,7 +3,12 @@ package net.nebupookins.sellyourshit
 import kotlinx.serialization.Serializable
 
 @Serializable
-enum class ListingStatus { DRAFT, ACTIVE, SOLD, CANCELLED }
+enum class ListingStatus {
+    DRAFT, ACTIVE, SOLD, CANCELLED;
+
+    /** A closed listing is finished: it will never be posted or renewed again. */
+    val isClosed: Boolean get() = this == SOLD || this == CANCELLED
+}
 
 @Serializable
 data class PriceHistoryEntry(
@@ -37,7 +42,12 @@ data class Item(
     val archivedAt: String? = null,
     val listings: List<Listing> = emptyList(),
     val photos: List<String> = emptyList()
-)
+) {
+    /** An item is closed once it has been posted somewhere and every posted listing is closed. */
+    val isClosed: Boolean
+        get() = listings.filter { it.status != ListingStatus.DRAFT }
+            .let { nonDraft -> nonDraft.isNotEmpty() && nonDraft.all { it.status.isClosed } }
+}
 
 @Serializable
 data class CreateItemRequest(

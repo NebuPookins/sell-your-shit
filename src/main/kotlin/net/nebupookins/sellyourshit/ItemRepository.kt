@@ -6,6 +6,8 @@ import java.awt.RenderingHints
 import java.awt.image.BufferedImage
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneOffset
@@ -20,6 +22,9 @@ class ItemRepository(private val dataDir: File) {
     private val itemsDir = File(dataDir, "items").also { it.mkdirs() }
     private val photosDir = File(dataDir, "photos")
 
+    /** Serialises every read-modify-write of item files; see [modifyItem]. */
+    private val writeLock = Any()
+
     fun createItem(rawDescription: String): Item {
         val now = Instant.now().toString()
         val item = Item(
@@ -33,7 +38,8 @@ class ItemRepository(private val dataDir: File) {
     }
 
     fun listItems(): List<Item> {
-        return (itemsDir.listFiles { f -> f.extension == "yaml" } ?: emptyArray())
+        // Older versions staged writes in "<id>.tmp.yaml"; a crash could leave one behind.
+        return (itemsDir.listFiles { f -> f.extension == "yaml" && !f.name.endsWith(".tmp.yaml") } ?: emptyArray())
             .mapNotNull { file ->
                 try {
                     Yaml.default.decodeFromString(Item.serializer(), file.readText())
@@ -59,55 +65,37 @@ class ItemRepository(private val dataDir: File) {
         }
     }
 
-    fun updateItem(id: String, rawDescription: String? = null): Item? {
-        val item = getItem(id) ?: return null
-        val updated = item.copy(
-            rawDescription = rawDescription ?: item.rawDescription,
-            updatedAt = Instant.now().toString()
-        )
-        saveItem(updated)
-        return updated
-    }
+    fun updateItem(id: String, rawDescription: String? = null): Item? =
+        modifyItem(id) { item, now ->
+            item.copy(rawDescription = rawDescription ?: item.rawDescription, updatedAt = now)
+        }
 
-    fun archiveItem(id: String): Item? {
-        val item = getItem(id) ?: return null
-        if (item.archivedAt != null) return item
-        val archived = item.copy(
-            archivedAt = Instant.now().toString(),
-            updatedAt = Instant.now().toString()
-        )
-        saveItem(archived)
-        return archived
-    }
+    fun archiveItem(id: String): Item? =
+        modifyItem(id) { item, now ->
+            if (item.archivedAt != null) item else item.copy(archivedAt = now, updatedAt = now)
+        }
 
     fun addPhoto(itemId: String, bytes: ByteArray): Item? {
-        val item = getItem(itemId) ?: return null
+        if (getItem(itemId) == null) return null
         val filename = "${UUID.randomUUID()}.jpg"
         File(photosDir, "$itemId/original").also { it.mkdirs() }
         File(photosDir, "$itemId/resized").also { it.mkdirs() }
         photoFile(itemId, "original", filename).writeBytes(bytes)
         photoFile(itemId, "resized", filename).writeBytes(processImage(bytes))
-        val updated = item.copy(
-            photos = item.photos + filename,
-            updatedAt = Instant.now().toString()
-        )
-        saveItem(updated)
-        return updated
+        return modifyItem(itemId) { item, now -> item.copy(photos = item.photos + filename, updatedAt = now) }
     }
 
-    fun deletePhoto(itemId: String, filename: String): Item? {
-        val item = getItem(itemId) ?: return null
-        // Only touch files the item actually owns; `filename` is untrusted input.
-        if (filename !in item.photos) return item
-        photoFile(itemId, "original", filename).delete()
-        photoFile(itemId, "resized", filename).delete()
-        val updated = item.copy(
-            photos = item.photos.filter { it != filename },
-            updatedAt = Instant.now().toString()
-        )
-        saveItem(updated)
-        return updated
-    }
+    fun deletePhoto(itemId: String, filename: String): Item? =
+        modifyItem(itemId) { item, now ->
+            // Only touch files the item actually owns; `filename` is untrusted input.
+            if (filename !in item.photos) {
+                item
+            } else {
+                photoFile(itemId, "original", filename).delete()
+                photoFile(itemId, "resized", filename).delete()
+                item.copy(photos = item.photos - filename, updatedAt = now)
+            }
+        }
 
     /**
      * Reorders the item's photos. [order] is treated as a ranking only: unknown and
@@ -115,44 +103,35 @@ class ItemRepository(private val dataDir: File) {
      * client last fetched the item) keep their relative order at the end. Reordering
      * can therefore never add, drop or duplicate a photo.
      */
-    fun reorderPhotos(itemId: String, order: List<String>): Item? {
-        val item = getItem(itemId) ?: return null
-        val ranked = order.filter { it in item.photos }.distinct()
-        val updated = item.copy(
-            photos = ranked + (item.photos - ranked.toSet()),
-            updatedAt = Instant.now().toString()
-        )
-        saveItem(updated)
-        return updated
-    }
+    fun reorderPhotos(itemId: String, order: List<String>): Item? =
+        modifyItem(itemId) { item, now ->
+            val ranked = order.filter { it in item.photos }.distinct()
+            item.copy(photos = ranked + (item.photos - ranked.toSet()), updatedAt = now)
+        }
 
     fun addGeneratedListing(
         itemId: String,
         platformId: String,
         fields: Map<String, String>,
         askingPrice: Double?
-    ): Item? {
-        val item = getItem(itemId) ?: return null
-        val now = Instant.now().toString()
-        val listing = Listing(
-            id = UUID.randomUUID().toString(),
-            platformId = platformId,
-            status = ListingStatus.DRAFT,
-            generatedFields = fields,
-            askingPrice = askingPrice,
-            createdAt = now,
-            updatedAt = now
-        )
-        val existingIdx = item.listings.indexOfFirst { it.platformId == platformId }
-        val updatedListings = if (existingIdx >= 0) {
-            item.listings.toMutableList().also { it[existingIdx] = listing }
-        } else {
-            item.listings + listing
+    ): Item? =
+        modifyItem(itemId) { item, now ->
+            val listing = Listing(
+                id = UUID.randomUUID().toString(),
+                platformId = platformId,
+                status = ListingStatus.DRAFT,
+                generatedFields = fields,
+                askingPrice = askingPrice,
+                createdAt = now,
+                updatedAt = now
+            )
+            val listings = if (item.listings.any { it.platformId == platformId }) {
+                item.listings.map { if (it.platformId == platformId) listing else it }
+            } else {
+                item.listings + listing
+            }
+            item.copy(listings = listings, updatedAt = now)
         }
-        val updated = item.copy(listings = updatedListings, updatedAt = now)
-        saveItem(updated)
-        return updated
-    }
 
     fun updateListing(
         listingId: String,
@@ -162,162 +141,114 @@ class ItemRepository(private val dataDir: File) {
         postedAt: String? = null,
         expiresAt: String? = null,
         externalId: String? = null
-    ): Listing? {
-        val items = listItems()
-        for (item in items) {
-            val idx = item.listings.indexOfFirst { it.id == listingId }
-            if (idx >= 0) {
-                val now = Instant.now().toString()
-                val existing = item.listings[idx]
-                val updated = existing.copy(
-                    generatedFields = fields,
-                    askingPrice = askingPrice,
-                    notes = notes,
-                    postedAt = postedAt ?: existing.postedAt,
-                    expiresAt = expiresAt ?: existing.expiresAt,
-                    externalId = externalId ?: existing.externalId,
-                    updatedAt = now
-                )
-                val updatedListings = item.listings.toMutableList().also { it[idx] = updated }
-                saveItem(item.copy(listings = updatedListings, updatedAt = now))
-                return updated
-            }
+    ): Listing? =
+        modifyListing(listingId) { existing, now ->
+            existing.copy(
+                generatedFields = fields,
+                askingPrice = askingPrice,
+                notes = notes,
+                postedAt = postedAt ?: existing.postedAt,
+                expiresAt = expiresAt ?: existing.expiresAt,
+                externalId = externalId ?: existing.externalId,
+                updatedAt = now
+            )
         }
-        return null
-    }
 
-    fun applyPriceDrop(listingId: String, newPrice: Double): Listing? {
-        val items = listItems()
-        for (item in items) {
-            val idx = item.listings.indexOfFirst { it.id == listingId }
-            if (idx >= 0) {
-                val now = Instant.now().toString()
-                val existing = item.listings[idx]
-                val oldPrice = existing.askingPrice
-                val updated = existing.copy(
-                    askingPrice = newPrice,
-                    priceHistory = existing.priceHistory + PriceHistoryEntry(
-                        price = oldPrice ?: newPrice,
-                        reason = "decay",
-                        date = now
-                    ),
-                    updatedAt = now
-                )
-                val updatedListings = item.listings.toMutableList().also { it[idx] = updated }
-                saveItem(item.copy(listings = updatedListings, updatedAt = now))
-                return updated
-            }
+    fun applyPriceDrop(listingId: String, newPrice: Double): Listing? =
+        modifyListing(listingId) { existing, now ->
+            existing.copy(
+                askingPrice = newPrice,
+                priceHistory = existing.priceHistory + PriceHistoryEntry(
+                    price = existing.askingPrice ?: newPrice,
+                    reason = "decay",
+                    date = now
+                ),
+                updatedAt = now
+            )
         }
-        return null
-    }
 
-    fun markItemAsSold(itemId: String): Item? {
-        val item = getItem(itemId) ?: return null
-        val now = Instant.now().toString()
-        val updatedListings = item.listings.map { listing ->
-            if (listing.status != ListingStatus.SOLD && listing.status != ListingStatus.CANCELLED) {
-                listing.copy(status = ListingStatus.SOLD, updatedAt = now)
-            } else {
-                listing
+    fun markItemAsSold(itemId: String): Item? =
+        modifyItem(itemId) { item, now ->
+            val listings = item.listings.map { listing ->
+                if (listing.status.isClosed) listing else listing.copy(status = ListingStatus.SOLD, updatedAt = now)
             }
+            item.copy(listings = listings, archivedAt = now, updatedAt = now)
         }
-        val updated = item.copy(
-            listings = updatedListings,
-            archivedAt = now,
-            updatedAt = now
-        )
-        saveItem(updated)
-        return updated
-    }
 
-    fun markListingStatus(listingId: String, status: ListingStatus): Listing? {
-        val items = listItems()
-        for (item in items) {
-            val idx = item.listings.indexOfFirst { it.id == listingId }
-            if (idx >= 0) {
-                val now = Instant.now().toString()
-                val updated = item.listings[idx].copy(
-                    status = status,
-                    updatedAt = now
-                )
-                val updatedListings = item.listings.toMutableList().also { it[idx] = updated }
-                val saved = item.copy(listings = updatedListings, updatedAt = now)
-                // Auto-archive when all non-DRAFT listings become SOLD or CANCELLED
-                if (status == ListingStatus.SOLD || status == ListingStatus.CANCELLED) {
-                    val nonDraft = updatedListings.filter { it.status != ListingStatus.DRAFT }
-                    if (nonDraft.isNotEmpty() && nonDraft.all { it.status == ListingStatus.SOLD || it.status == ListingStatus.CANCELLED }) {
-                        saveItem(saved.copy(archivedAt = now, updatedAt = now))
-                    } else {
-                        saveItem(saved)
-                    }
-                } else {
-                    saveItem(saved)
-                }
-                return updated
-            }
-        }
-        return null
-    }
+    fun markListingStatus(listingId: String, status: ListingStatus): Listing? =
+        modifyListing(
+            listingId,
+            // Auto-archive once closing this listing closes the whole item
+            finishItem = { item, now -> if (status.isClosed && item.isClosed) item.copy(archivedAt = now) else item }
+        ) { existing, now -> existing.copy(status = status, updatedAt = now) }
 
     fun listArchivedItems(): List<Item> {
         return listItems().filter { it.archivedAt != null }
     }
 
-    fun renewListing(listingId: String, newPrice: Double?, dropPercent: Double, newExpiresAt: String? = null): Listing? {
-        val items = listItems()
-        for (item in items) {
-            val idx = item.listings.indexOfFirst { it.id == listingId }
-            if (idx >= 0) {
-                val now = Instant.now().toString()
-                val existing = item.listings[idx]
-                val oldPrice = existing.askingPrice
-                val effectiveNewPrice = newPrice ?: oldPrice?.let {
-                    Math.round(it * (1.0 - dropPercent) * 100.0) / 100.0
-                } ?: return null
-
-                val updated = existing.copy(
-                    askingPrice = effectiveNewPrice,
-                    expiresAt = newExpiresAt ?: existing.expiresAt,
-                    priceHistory = existing.priceHistory + PriceHistoryEntry(
-                        price = oldPrice ?: effectiveNewPrice,
-                        reason = "decay",
-                        date = now
-                    ),
-                    updatedAt = now
-                )
-                val updatedListings = item.listings.toMutableList().also { it[idx] = updated }
-                saveItem(item.copy(listings = updatedListings, updatedAt = now))
-                return updated
-            }
+    fun renewListing(listingId: String, newPrice: Double?, dropPercent: Double, newExpiresAt: String? = null): Listing? =
+        modifyListing(listingId) { existing, now ->
+            val oldPrice = existing.askingPrice
+            val effectiveNewPrice = newPrice ?: oldPrice?.let {
+                Math.round(it * (1.0 - dropPercent) * 100.0) / 100.0
+            } ?: return@modifyListing null
+            existing.copy(
+                askingPrice = effectiveNewPrice,
+                expiresAt = newExpiresAt ?: existing.expiresAt,
+                priceHistory = existing.priceHistory + PriceHistoryEntry(
+                    price = oldPrice ?: effectiveNewPrice,
+                    reason = "decay",
+                    date = now
+                ),
+                updatedAt = now
+            )
         }
-        return null
-    }
 
-    fun markListingPosted(listingId: String, postedAt: String, expiresAt: String, externalId: String?): Listing? {
-        val items = listItems()
-        for (item in items) {
-            val idx = item.listings.indexOfFirst { it.id == listingId }
-            if (idx >= 0) {
-                val now = Instant.now().toString()
-                val existing = item.listings[idx]
-                val priceEntry = existing.askingPrice?.let {
-                    PriceHistoryEntry(price = it, reason = "initial", date = postedAt)
-                }
-                val updated = existing.copy(
-                    status = ListingStatus.ACTIVE,
-                    postedAt = postedAt,
-                    expiresAt = expiresAt,
-                    externalId = externalId,
-                    priceHistory = if (priceEntry != null) existing.priceHistory + priceEntry else existing.priceHistory,
-                    updatedAt = now
-                )
-                val updatedListings = item.listings.toMutableList().also { it[idx] = updated }
-                saveItem(item.copy(listings = updatedListings, updatedAt = now))
-                return updated
+    fun markListingPosted(listingId: String, postedAt: String, expiresAt: String, externalId: String?): Listing? =
+        modifyListing(listingId) { existing, now ->
+            val priceEntry = existing.askingPrice?.let {
+                PriceHistoryEntry(price = it, reason = "initial", date = postedAt)
             }
+            existing.copy(
+                status = ListingStatus.ACTIVE,
+                postedAt = postedAt,
+                expiresAt = expiresAt,
+                externalId = externalId,
+                priceHistory = existing.priceHistory + listOfNotNull(priceEntry),
+                updatedAt = now
+            )
         }
-        return null
-    }
+
+    /**
+     * Applies [transform] to item [id] and persists the result, as one atomic step with
+     * respect to every other mutation. Concurrent requests (e.g. an auto-save racing a
+     * status change) would otherwise each read the same snapshot and the later save would
+     * silently discard the earlier one's changes. Returns null if the item does not exist.
+     */
+    private fun modifyItem(id: String, transform: (item: Item, now: String) -> Item): Item? =
+        synchronized(writeLock) {
+            val item = getItem(id) ?: return null
+            transform(item, Instant.now().toString()).also { if (it != item) saveItem(it) }
+        }
+
+    /**
+     * Like [modifyItem], but locates the item owning [listingId] and replaces that listing
+     * with [transform]'s result (a null result aborts without saving). [finishItem] may
+     * further adjust the item after the listing has been replaced.
+     */
+    private fun modifyListing(
+        listingId: String,
+        finishItem: (item: Item, now: String) -> Item = { item, _ -> item },
+        transform: (listing: Listing, now: String) -> Listing?
+    ): Listing? =
+        synchronized(writeLock) {
+            val item = listItems().firstOrNull { item -> item.listings.any { it.id == listingId } } ?: return null
+            val now = Instant.now().toString()
+            val updated = transform(item.listings.first { it.id == listingId }, now) ?: return null
+            val listings = item.listings.map { if (it.id == listingId) updated else it }
+            saveItem(finishItem(item.copy(listings = listings, updatedAt = now), now))
+            updated
+        }
 
     private fun parseInstant(s: String): Instant? =
         runCatching { Instant.parse(s) }.getOrNull()
@@ -333,9 +264,7 @@ class ItemRepository(private val dataDir: File) {
 
         for (item in listItems()) {
             val nonDraftListings = item.listings.filter { it.status != ListingStatus.DRAFT }
-            if (nonDraftListings.isNotEmpty() && nonDraftListings.all {
-                it.status == ListingStatus.SOLD || it.status == ListingStatus.CANCELLED
-            }) {
+            if (item.isClosed) {
                 closedItems.add(item)
                 continue
             }
@@ -346,7 +275,7 @@ class ItemRepository(private val dataDir: File) {
 
             for (listing in item.listings) {
                 if (listing.status != ListingStatus.ACTIVE) {
-                    if (hasAnySold && listing.status != ListingStatus.SOLD && listing.status != ListingStatus.CANCELLED) {
+                    if (hasAnySold && !listing.status.isClosed) {
                         val postedAtInstant = listing.postedAt?.let { parseInstant(it) }
                         val daysActive = postedAtInstant?.let { ChronoUnit.DAYS.between(it, now).toInt() }
                         needsAction.add(
@@ -464,12 +393,20 @@ class ItemRepository(private val dataDir: File) {
         name.isNotEmpty() && name != "." && name != ".." &&
             name.none { it == '/' || it == '\\' || it == '\u0000' }
 
+    /**
+     * Writes [item] atomically: the YAML goes to a uniquely named temp file (whose `.tmp`
+     * extension keeps [listItems] from ever reading it) which then replaces the real file
+     * in one rename, so readers never observe a partially written item.
+     */
     fun saveItem(item: Item) {
         val yaml = Yaml.default.encodeToString(Item.serializer(), item)
-        val file = File(itemsDir, "${item.id}.yaml")
-        val tmp = File(itemsDir, "${item.id}.tmp.yaml")
-        tmp.writeText(yaml)
-        tmp.renameTo(file)
+        val tmp = File(itemsDir, "${item.id}.${UUID.randomUUID()}.tmp")
+        try {
+            tmp.writeText(yaml)
+            Files.move(tmp.toPath(), File(itemsDir, "${item.id}.yaml").toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } finally {
+            tmp.delete()
+        }
     }
 
     private fun processImage(bytes: ByteArray, maxDim: Int = 1024, quality: Float = 0.85f): ByteArray {
