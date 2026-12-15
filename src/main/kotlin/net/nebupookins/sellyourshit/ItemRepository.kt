@@ -3,6 +3,7 @@ package net.nebupookins.sellyourshit
 import com.charleskorn.kaml.Yaml
 import org.slf4j.LoggerFactory
 import java.awt.RenderingHints
+import java.awt.geom.AffineTransform
 import java.awt.image.BufferedImage
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -411,8 +412,8 @@ class ItemRepository(private val dataDir: File) {
 
     private fun processImage(bytes: ByteArray, maxDim: Int = 1024, quality: Float = 0.85f): ByteArray {
         val orig = ImageIO.read(bytes.inputStream()) ?: return bytes
-        val w = orig.width
-        val h = orig.height
+        val orientation = ExifOrientation.of(bytes)
+        val (w, h) = if (orientation.swapsDimensions) orig.height to orig.width else orig.width to orig.height
         val (newW, newH) = if (w <= maxDim && h <= maxDim) {
             w to h
         } else {
@@ -422,7 +423,10 @@ class ItemRepository(private val dataDir: File) {
         val output = BufferedImage(newW, newH, BufferedImage.TYPE_INT_RGB)
         val g = output.createGraphics()
         g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC)
-        g.drawImage(orig, 0, 0, newW, newH, null)
+        // Scale the upright image to fit, after first rotating/flipping it upright.
+        val toOutput = AffineTransform.getScaleInstance(newW.toDouble() / w, newH.toDouble() / h)
+            .apply { concatenate(orientation.transform(orig.width, orig.height)) }
+        g.drawImage(orig, toOutput, null)
         g.dispose()
         val bos = ByteArrayOutputStream()
         val writer = ImageIO.getImageWritersByFormatName("jpeg").next()
