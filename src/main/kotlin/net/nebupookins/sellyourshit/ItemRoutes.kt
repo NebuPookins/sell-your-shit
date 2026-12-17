@@ -2,9 +2,12 @@ package net.nebupookins.sellyourshit
 
 import io.ktor.http.*
 import io.ktor.http.content.*
+import io.ktor.server.application.*
 import io.ktor.server.request.*
 import io.ktor.server.response.*
 import io.ktor.server.routing.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.slf4j.LoggerFactory
 
 private val logger = LoggerFactory.getLogger("ItemRoutes")
@@ -59,29 +62,11 @@ fun Route.itemRoutes(
 
     route("/api/v1/items") {
         post {
-            val multipart = call.receiveMultipart()
-            var rawDescription = ""
-            val photoBytes = mutableListOf<ByteArray>()
-
-            multipart.forEachPart { part ->
-                when (part) {
-                    is PartData.FormItem -> when (part.name) {
-                        "rawDescription" -> rawDescription = part.value
-                    }
-                    is PartData.FileItem -> {
-                        val bytes = @Suppress("DEPRECATION") part.streamProvider().readBytes()
-                        if (bytes.isNotEmpty()) photoBytes.add(bytes)
-                    }
-                    else -> {}
-                }
-                part.dispose()
-            }
-
-            logger.info("Creating item: descLen=${rawDescription.length}, photos=${photoBytes.size}")
-            var item = itemRepo.createItem(rawDescription)
-            for (bytes in photoBytes) {
-                item = itemRepo.addPhoto(item.id, bytes) ?: item
-            }
+            val upload = call.receivePhotoUpload() ?: return@post call.respondNotAnImage()
+            val rawDescription = upload.fields["rawDescription"] ?: ""
+            logger.info("Creating item: descLen=${rawDescription.length}, photos=${upload.photos.size}")
+            val created = itemRepo.createItem(rawDescription)
+            val item = itemRepo.addPhotos(created.id, upload.photos) ?: created
             logger.info("Created item id=${item.id}")
             call.respond(HttpStatusCode.Created, item)
         }
@@ -165,20 +150,13 @@ fun Route.itemRoutes(
             route("/photos") {
                 post {
                     val id = call.parameters["id"]!!
-                    val multipart = call.receiveMultipart()
-                    var item = itemRepo.getItem(id)
-                    if (item == null) {
-                        call.respond(HttpStatusCode.NotFound, mapOf("error" to "Item not found"))
-                        return@post
+                    if (itemRepo.getItem(id) == null) {
+                        return@post call.respond(HttpStatusCode.NotFound, mapOf("error" to "Item not found"))
                     }
-                    multipart.forEachPart { part ->
-                        if (part is PartData.FileItem) {
-                            val bytes = @Suppress("DEPRECATION") part.streamProvider().readBytes()
-                            if (bytes.isNotEmpty()) item = itemRepo.addPhoto(id, bytes)
-                        }
-                        part.dispose()
-                    }
-                    call.respond(item!!)
+                    val upload = call.receivePhotoUpload() ?: return@post call.respondNotAnImage()
+                    val item = itemRepo.addPhotos(id, upload.photos)
+                        ?: return@post call.respond(HttpStatusCode.NotFound, mapOf("error" to "Item not found"))
+                    call.respond(item)
                 }
 
                 patch("/order") {
@@ -200,3 +178,34 @@ fun Route.itemRoutes(
         }
     }
 }
+
+private class PhotoUpload(val fields: Map<String, String>, val photos: List<UploadedPhoto>)
+
+/**
+ * Reads a multipart request's form fields and photo files, decoding every non-empty file.
+ * Returns null if any file is not an image, so a request containing a bad file is rejected
+ * as a whole before anything is written.
+ */
+private suspend fun ApplicationCall.receivePhotoUpload(): PhotoUpload? {
+    val fields = mutableMapOf<String, String>()
+    val files = mutableListOf<ByteArray>()
+    receiveMultipart().forEachPart { part ->
+        when (part) {
+            is PartData.FormItem -> part.name?.let { fields[it] = part.value }
+            is PartData.FileItem -> {
+                val bytes = @Suppress("DEPRECATION") part.streamProvider().readBytes()
+                if (bytes.isNotEmpty()) files.add(bytes)
+            }
+            else -> {}
+        }
+        part.dispose()
+    }
+    // Decoding and resizing is CPU-bound; keep it off the request-handling threads.
+    val photos = withContext(Dispatchers.Default) {
+        files.map { UploadedPhoto.decode(it) ?: return@withContext null }
+    } ?: return null
+    return PhotoUpload(fields, photos)
+}
+
+private suspend fun ApplicationCall.respondNotAnImage() =
+    respond(HttpStatusCode.BadRequest, mapOf("error" to "Uploaded file is not a supported image (use JPEG or PNG)"))

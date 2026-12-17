@@ -102,7 +102,10 @@ function AddPhotos({ itemId, onUpdate }: { itemId: string; onUpdate: (i: Item) =
       const formData = new FormData()
       for (const file of files) formData.append('photos', file)
       const res = await fetch(`/api/v1/items/${itemId}/photos`, { method: 'POST', body: formData })
-      if (!res.ok) throw new Error(`Server error: ${res.status}`)
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}))
+        throw new Error(body.error ?? `Server error: ${res.status}`)
+      }
       onUpdate(await res.json())
       if (inputRef.current) inputRef.current.value = ''
     } catch (err) {

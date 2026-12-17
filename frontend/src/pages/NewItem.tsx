@@ -94,7 +94,10 @@ for (const file of photos) {
         method: 'POST',
         body: formData,
       })
-      if (!res.ok) throw new Error(`Server error: ${res.status}`)
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}))
+        throw new Error(body.error ?? `Server error: ${res.status}`)
+      }
       const item: Item = await res.json()
       setCreatedItemId(item.id)
 

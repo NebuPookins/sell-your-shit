@@ -48,7 +48,7 @@ class PhotoOrientationTest {
     private fun resize(bytes: ByteArray): BufferedImage {
         val repo = ItemRepository(Files.createTempDirectory("sell-your-shit-orient").toFile())
         val item = repo.createItem("x")
-        val filename = repo.addPhoto(item.id, bytes)!!.photos.single()
+        val filename = repo.addPhotos(item.id, listOf(UploadedPhoto.decode(bytes)!!))!!.photos.single()
         val file: File = repo.getResizedPhotoFile(item.id, filename)!!
         return ImageIO.read(file)
     }

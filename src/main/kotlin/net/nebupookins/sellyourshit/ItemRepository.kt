@@ -2,10 +2,6 @@ package net.nebupookins.sellyourshit
 
 import com.charleskorn.kaml.Yaml
 import org.slf4j.LoggerFactory
-import java.awt.RenderingHints
-import java.awt.geom.AffineTransform
-import java.awt.image.BufferedImage
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -14,9 +10,6 @@ import java.time.LocalDate
 import java.time.ZoneOffset
 import java.time.temporal.ChronoUnit
 import java.util.UUID
-import javax.imageio.IIOImage
-import javax.imageio.ImageIO
-import javax.imageio.ImageWriteParam
 
 class ItemRepository(private val dataDir: File) {
     private val logger = LoggerFactory.getLogger(ItemRepository::class.java)
@@ -76,14 +69,19 @@ class ItemRepository(private val dataDir: File) {
             if (item.archivedAt != null) item else item.copy(archivedAt = now, updatedAt = now)
         }
 
-    fun addPhoto(itemId: String, bytes: ByteArray): Item? {
+    /** Stores [photos] and appends them to the item's photo list in a single item write. */
+    fun addPhotos(itemId: String, photos: List<UploadedPhoto>): Item? {
         if (getItem(itemId) == null) return null
-        val filename = "${UUID.randomUUID()}.jpg"
-        File(photosDir, "$itemId/original").also { it.mkdirs() }
-        File(photosDir, "$itemId/resized").also { it.mkdirs() }
-        photoFile(itemId, "original", filename).writeBytes(bytes)
-        photoFile(itemId, "resized", filename).writeBytes(processImage(bytes))
-        return modifyItem(itemId) { item, now -> item.copy(photos = item.photos + filename, updatedAt = now) }
+        File(photosDir, "$itemId/original").mkdirs()
+        File(photosDir, "$itemId/resized").mkdirs()
+        val filenames = photos.map { photo ->
+            "${UUID.randomUUID()}.jpg".also { filename ->
+                photoFile(itemId, "original", filename).writeBytes(photo.original)
+                photoFile(itemId, "resized", filename).writeBytes(photo.resized)
+            }
+        }
+        if (filenames.isEmpty()) return getItem(itemId)
+        return modifyItem(itemId) { item, now -> item.copy(photos = item.photos + filenames, updatedAt = now) }
     }
 
     fun deletePhoto(itemId: String, filename: String): Item? =
@@ -408,36 +406,5 @@ class ItemRepository(private val dataDir: File) {
         } finally {
             tmp.delete()
         }
-    }
-
-    private fun processImage(bytes: ByteArray, maxDim: Int = 1024, quality: Float = 0.85f): ByteArray {
-        val orig = ImageIO.read(bytes.inputStream()) ?: return bytes
-        val orientation = ExifOrientation.of(bytes)
-        val (w, h) = if (orientation.swapsDimensions) orig.height to orig.width else orig.width to orig.height
-        val (newW, newH) = if (w <= maxDim && h <= maxDim) {
-            w to h
-        } else {
-            val ratio = minOf(maxDim.toDouble() / w, maxDim.toDouble() / h)
-            (w * ratio).toInt() to (h * ratio).toInt()
-        }
-        val output = BufferedImage(newW, newH, BufferedImage.TYPE_INT_RGB)
-        val g = output.createGraphics()
-        g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC)
-        // Scale the upright image to fit, after first rotating/flipping it upright.
-        val toOutput = AffineTransform.getScaleInstance(newW.toDouble() / w, newH.toDouble() / h)
-            .apply { concatenate(orientation.transform(orig.width, orig.height)) }
-        g.drawImage(orig, toOutput, null)
-        g.dispose()
-        val bos = ByteArrayOutputStream()
-        val writer = ImageIO.getImageWritersByFormatName("jpeg").next()
-        val ios = ImageIO.createImageOutputStream(bos)
-        writer.output = ios
-        val param = writer.defaultWriteParam
-        param.compressionMode = ImageWriteParam.MODE_EXPLICIT
-        param.compressionQuality = quality
-        writer.write(null, IIOImage(output, null, null), param)
-        writer.dispose()
-        ios.close()
-        return bos.toByteArray()
     }
 }

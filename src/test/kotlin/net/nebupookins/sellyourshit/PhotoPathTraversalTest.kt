@@ -4,9 +4,12 @@ import io.ktor.client.request.*
 import io.ktor.client.statement.*
 import io.ktor.http.*
 import io.ktor.server.testing.*
+import java.awt.image.BufferedImage
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.file.Files
 import java.time.Instant
+import javax.imageio.ImageIO
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -27,7 +30,8 @@ class PhotoPathTraversalTest {
         repo.saveItem(item)
         // A real photo ensures photos/{id}/original and photos/{id}/resized exist,
         // so that ".." segments beneath them resolve on the filesystem.
-        val withPhoto = repo.addPhoto(item.id, "not-really-an-image".toByteArray())!!
+        val png = ByteArrayOutputStream().also { ImageIO.write(BufferedImage(4, 4, BufferedImage.TYPE_INT_RGB), "png", it) }
+        val withPhoto = repo.addPhotos(item.id, listOf(UploadedPhoto.decode(png.toByteArray())!!))!!
         File(dataDir, "secret.txt").writeText("TOP SECRET")
         return dataDir to withPhoto
     }
